@@ -1,0 +1,91 @@
+name: Build HTML to APK
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        required: true
+      package_name:
+        required: true
+      html_base64:
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate Android WebView Project
+        run: |
+          mkdir -p app/src/main/assets/www
+          PKG_PATH=$(echo "${{ inputs.package_name }}" | tr '.' '/')
+          mkdir -p "app/src/main/java/$PKG_PATH"
+          echo "${{ inputs.html_base64 }}" | base64 -d > app/src/main/assets/www/index.html
+
+          cat <<EOF > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="${{ inputs.app_name }}" android:usesCleartextTraffic="true" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat <<EOF > "app/src/main/java/$PKG_PATH/MainActivity.java"
+          package ${{ inputs.package_name }};
+          import android.os.Bundle;
+          import android.webkit.*;
+          import androidx.appcompat.app.AppCompatActivity;
+          public class MainActivity extends AppCompatActivity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  WebView w = new WebView(this);
+                  setContentView(w);
+                  w.getSettings().setJavaScriptEnabled(true);
+                  w.getSettings().setDomStorageEnabled(true);
+                  w.setWebViewClient(new WebViewClient());
+                  w.loadUrl("file:///android_asset/www/index.html");
+              }
+          }
+          EOF
+
+          cat <<EOF > settings.gradle
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "App"
+          include ':app'
+          EOF
+
+          cat <<EOF > build.gradle
+          plugins { id 'com.android.application' version '8.7.0' apply false }
+          EOF
+
+          cat <<EOF > app/build.gradle
+          plugins { id 'com.android.application' }
+          android {
+              namespace '${{ inputs.package_name }}'
+              compileSdk 35
+              defaultConfig { applicationId "${{ inputs.package_name }}"; minSdk 24; targetSdk 35; versionCode 1; versionName "1.0" }
+          }
+          dependencies { implementation 'androidx.appcompat:appcompat:1.7.0' }
+          EOF
+
+      - name: Build APK with Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
