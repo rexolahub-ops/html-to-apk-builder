@@ -1,18 +1,14 @@
 name: Build HTML to APK
 on:
   workflow_dispatch:
-    inputs:
-      app_name:
-        required: true
-      package_name:
-        required: true
-      html_base64:
-        required: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout build package
+        uses: actions/checkout@v4
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
@@ -20,15 +16,51 @@ jobs:
           distribution: 'temurin'
 
       - name: Generate Android WebView Project
-        env:
-          APP_NAME: ${{ inputs.app_name }}
-          PKG_NAME: ${{ inputs.package_name }}
-          HTML_B64: ${{ inputs.html_base64 }}
         run: |
-          mkdir -p app/src/main/assets/www
+          mkdir -p _unpack app/src/main/assets/www app/src/main/res/drawable
+          unzip -o builds/latest_build.zip -d _unpack
+
+          APP_NAME=$(jq -r '.app_name' _unpack/config.json)
+          PKG_NAME=$(jq -r '.package_name' _unpack/config.json)
+          PERM_STORAGE=$(jq -r '.perm_storage' _unpack/config.json)
+          PERM_CAMERA=$(jq -r '.perm_camera' _unpack/config.json)
+          PERM_MIC=$(jq -r '.perm_microphone' _unpack/config.json)
+          SPLASH_ANIM=$(jq -r '.splash_animation' _unpack/config.json)
+
           PKG_PATH=$(echo "$PKG_NAME" | tr '.' '/')
           mkdir -p "app/src/main/java/$PKG_PATH"
-          echo "$HTML_B64" | base64 -d > app/src/main/assets/www/index.html
+          cp -r _unpack/www/* app/src/main/assets/www/
+
+          ICON_ATTR=""
+          HAS_ICON="false"
+          if [ -f _unpack/icon.png ]; then
+            cp _unpack/icon.png app/src/main/res/drawable/ic_launcher.png
+            ICON_ATTR='android:icon="@drawable/ic_launcher"'
+            HAS_ICON="true"
+          fi
+
+          HAS_SPLASH="false"
+          if [ -f _unpack/splash.png ]; then
+            cp _unpack/splash.png app/src/main/res/drawable/splash_logo.png
+            HAS_SPLASH="true"
+          fi
+
+          PERMS='    <uses-permission android:name="android.permission.INTERNET" />'
+          if [ "$PERM_STORAGE" = "true" ]; then
+            PERMS="$PERMS
+              <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />
+              <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />
+              <uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />
+              <uses-permission android:name=\"android.permission.READ_MEDIA_AUDIO\" />"
+          fi
+          if [ "$PERM_CAMERA" = "true" ]; then
+            PERMS="$PERMS
+              <uses-permission android:name=\"android.permission.CAMERA\" />"
+          fi
+          if [ "$PERM_MIC" = "true" ]; then
+            PERMS="$PERMS
+              <uses-permission android:name=\"android.permission.RECORD_AUDIO\" />"
+          fi
 
           cat <<EOF > gradle.properties
           android.useAndroidX=true
@@ -39,9 +71,13 @@ jobs:
           cat <<EOF > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
-              <application android:label="$APP_NAME" android:usesCleartextTraffic="true" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
-                  <activity android:name=".MainActivity" android:exported="true">
+          $PERMS
+              <application
+                  $ICON_ATTR
+                  android:label="$APP_NAME"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -53,18 +89,148 @@ jobs:
 
           cat <<EOF > "app/src/main/java/$PKG_PATH/MainActivity.java"
           package $PKG_NAME;
+
+          import android.Manifest;
+          import android.annotation.SuppressLint;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.os.Build;
           import android.os.Bundle;
-          import android.webkit.*;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.animation.AlphaAnimation;
+          import android.view.animation.AnimationSet;
+          import android.view.animation.ScaleAnimation;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
           import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import java.util.ArrayList;
+          import java.util.List;
+
           public class MainActivity extends AppCompatActivity {
-              @Override protected void onCreate(Bundle b) {
+              private WebView webView;
+              private static final boolean PERM_STORAGE = $PERM_STORAGE;
+              private static final boolean PERM_CAMERA = $PERM_CAMERA;
+              private static final boolean PERM_MIC = $PERM_MIC;
+              private static final boolean SPLASH_ANIM = $SPLASH_ANIM;
+              private static final boolean HAS_SPLASH = $HAS_SPLASH;
+              private static final boolean HAS_ICON = $HAS_ICON;
+
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle b) {
                   super.onCreate(b);
-                  WebView w = new WebView(this);
-                  setContentView(w);
-                  w.getSettings().setJavaScriptEnabled(true);
-                  w.getSettings().setDomStorageEnabled(true);
-                  w.setWebViewClient(new WebViewClient());
-                  w.loadUrl("file:///android_asset/www/index.html");
+
+                  FrameLayout root = new FrameLayout(this);
+                  webView = new WebView(this);
+                  root.addView(webView, new FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> request.grant(request.getResources()));
+                      }
+                  });
+                  webView.loadUrl("file:///android_asset/www/index.html");
+
+                  if (SPLASH_ANIM) {
+                      LinearLayout splash = new LinearLayout(this);
+                      splash.setOrientation(LinearLayout.VERTICAL);
+                      splash.setGravity(Gravity.CENTER);
+                      splash.setBackgroundColor(Color.WHITE);
+
+                      int resId = 0;
+                      if (HAS_SPLASH) resId = getResources().getIdentifier("splash_logo", "drawable", getPackageName());
+                      else if (HAS_ICON) resId = getResources().getIdentifier("ic_launcher", "drawable", getPackageName());
+
+                      if (resId != 0) {
+                          ImageView img = new ImageView(this);
+                          img.setImageResource(resId);
+                          int size = (int) (140 * getResources().getDisplayMetrics().density);
+                          splash.addView(img, new LinearLayout.LayoutParams(size, size));
+                      }
+
+                      TextView title = new TextView(this);
+                      title.setText("$APP_NAME");
+                      title.setTextSize(22);
+                      title.setTextColor(Color.parseColor("#111827"));
+                      title.setPadding(0, 24, 0, 0);
+                      title.setGravity(Gravity.CENTER);
+                      splash.addView(title);
+
+                      AnimationSet anim = new AnimationSet(true);
+                      ScaleAnimation scale = new ScaleAnimation(0.75f, 1.0f, 0.75f, 1.0f,
+                          ScaleAnimation.RELATIVE_TO_SELF, 0.5f, ScaleAnimation.RELATIVE_TO_SELF, 0.5f);
+                      scale.setDuration(700);
+                      AlphaAnimation fadeIn = new AlphaAnimation(0f, 1f);
+                      fadeIn.setDuration(700);
+                      anim.addAnimation(scale);
+                      anim.addAnimation(fadeIn);
+                      splash.startAnimation(anim);
+
+                      root.addView(splash, new FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+                      new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                          splash.animate().alpha(0f).setDuration(400).withEndAction(() -> {
+                              splash.setVisibility(View.GONE);
+                              requestAppPermissions();
+                          }).start();
+                      }, 1600);
+                  } else {
+                      requestAppPermissions();
+                  }
+
+                  setContentView(root);
+              }
+
+              private void requestAppPermissions() {
+                  List<String> needed = new ArrayList<>();
+                  if (PERM_CAMERA && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.CAMERA);
+                  }
+                  if (PERM_MIC && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.RECORD_AUDIO);
+                  }
+                  if (PERM_STORAGE) {
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+                              needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                              needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+                          }
+                      } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                      }
+                  }
+                  if (!needed.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) webView.goBack();
+                  else super.onBackPressed();
               }
           }
           EOF
